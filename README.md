@@ -10,8 +10,11 @@ Sticky notes for developers on Linux and macOS, built with Rust, GTK4 and libadw
 - Note colors, pinning, autosave
 - Top-bar icon: click to open a quick search panel, click again (or Esc) to hide
 - Fully offline. Move notes between machines with Export / Import (main menu)
-- **Check for Updates…** (main menu or top-bar menu) looks up the latest GitHub release;
-  it is the only time DevSticky goes online, and only when you click it
+- **Rephraser…** (main menu, Ctrl/⌘+R): turns your text into polished **Formal** or
+  **Academic** English using a free AI model with your own API key
+- **Add to Google Calendar…** (main menu): sign in with Google once, then add events
+- **Check for Updates…** (main menu or top-bar menu) looks up the latest GitHub release
+- DevSticky only goes online when you use one of these three features
 
 Notes are stored in `~/.local/share/devsticky/notes.db` (SQLite).
 
@@ -26,6 +29,58 @@ Notes are stored in `~/.local/share/devsticky/notes.db` (SQLite).
 - a note you deleted stays deleted, unless the file has an edit made after the deletion
 
 Importing the same file twice is harmless.
+
+## Rephraser
+
+Main menu → **Rephraser…**. Paste text, pick **Formal** (emails, letters, reports) or
+**Academic** (papers, theses), and click **Convert** (Ctrl/⌘+Enter). Grammar is fixed and
+the meaning, facts and formatting are kept.
+
+It needs an API key from an AI service with a free tier; the gear button opens its settings:
+
+| Service | Suggested model | Free key |
+|---|---|---|
+| **Google Gemini** (recommended) | `gemini-3.5-flash-lite` | https://aistudio.google.com/app/apikey |
+| Groq | `llama-3.3-70b-versatile` | https://console.groq.com/keys |
+| OpenRouter | `meta-llama/llama-3.3-70b-instruct:free` | https://openrouter.ai/settings/keys |
+
+The model list (button next to Model) is fetched live from the service, best first. When
+a service retires the chosen model, DevSticky switches to its best current one by itself.
+Your text is sent to the chosen service only when you click Convert.
+
+## Add to Google Calendar
+
+Main menu → **Add to Google Calendar…**, click **Sign In** once (your browser opens Google's
+sign-in page), then fill in title, date, time and duration. DevSticky can only create and
+edit calendar events; it never reads your email or other data.
+
+API keys and the Google sign-in are kept in the system keychain (macOS Keychain; GNOME
+Keyring / KWallet on Linux). On a Linux desktop without a keyring they are kept in
+`~/.local/share/devsticky/secrets.json`, readable only by you.
+
+### Setting up Google sign-in (for whoever builds DevSticky)
+
+1. In [Google Cloud Console](https://console.cloud.google.com/) create a project and enable
+   the **Google Calendar API**.
+2. **Google Auth Platform → Branding**: app name, support email. **Audience**: External.
+   **Data access**: add the scope `.../auth/calendar.events`.
+3. **Clients → Create client → Desktop app**. Note the client ID and client secret.
+4. Give them to the build in either of these ways (both are read when compiling):
+   - **Local builds:** create `google-oauth.env` next to `Cargo.toml` (git-ignored):
+
+     ```sh
+     DEVSTICKY_GOOGLE_CLIENT_ID=….apps.googleusercontent.com
+     DEVSTICKY_GOOGLE_CLIENT_SECRET=…
+     ```
+
+     Then `cargo run`, `./scripts/install.sh` and the packaging scripts pick them up.
+   - **GitHub releases:** add both as repository secrets
+     (Settings → Secrets and variables → Actions) with the same names.
+
+While the project's publishing status is **Testing**, only the test users you list can sign
+in and they must sign in again every 7 days. To open it to everyone, publish the app and
+submit it for Google's verification (`calendar.events` is a sensitive scope); until verified,
+users see an "unverified app" warning.
 
 ## Install
 

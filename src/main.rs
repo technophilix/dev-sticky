@@ -1,5 +1,7 @@
 mod autostart;
+mod calendar_dialog;
 mod db;
+mod google_calendar;
 mod list_window;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -8,6 +10,10 @@ mod macos_bundle;
 mod markdown;
 mod migrate;
 mod model;
+mod rephrase;
+mod rephraser;
+mod secrets;
+mod settings;
 mod note_window;
 #[cfg(target_os = "macos")]
 mod single_instance;
@@ -118,6 +124,20 @@ fn setup_actions(app: &adw::Application, state: &Rc<AppState>, panel: &list_wind
     import.connect_activate(move |_, _| import_notes(&s, &p));
     app.add_action(&import);
 
+    let rephraser = gio::SimpleAction::new("rephraser", None);
+    let a = app.downgrade();
+    rephraser.connect_activate(move |_, _| {
+        if let Some(app) = a.upgrade() {
+            rephraser::show(&app);
+        }
+    });
+    app.add_action(&rephraser);
+
+    let calendar = gio::SimpleAction::new("add-to-calendar", None);
+    let p = panel.clone();
+    calendar.connect_activate(move |_, _| calendar_dialog::show(&p));
+    app.add_action(&calendar);
+
     let check_updates = gio::SimpleAction::new("check-updates", None);
     let p = panel.clone();
     check_updates.connect_activate(move |action, _| check_for_updates(action, &p));
@@ -155,6 +175,7 @@ fn setup_actions(app: &adw::Application, state: &Rc<AppState>, panel: &list_wind
     app.set_accels_for_action("win.toggle-task", &["<Primary>t"]);
     app.set_accels_for_action("app.show-notes", &["<Primary>l"]);
     app.set_accels_for_action("app.quit", &["<Primary>q"]);
+    app.set_accels_for_action("app.rephraser", &["<Primary>r"]);
     app.set_accels_for_action("window.close", &["<Primary>w"]);
     app.set_accels_for_action("win.focus-search", &["<Primary>f"]);
     app.set_accels_for_action("win.toggle-preview", &["<Primary>e"]);

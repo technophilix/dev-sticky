@@ -1,2 +1,9 @@
 /target
 /dist
+
+# Website (hosted separately on the domain)
+/site/
+
+# Google OAuth client for local builds (see build.rs)
+/google-oauth.env
+.DS_Store

@@ -341,6 +341,10 @@ pub fn build(app: &adw::Application, state: &Rc<AppState>) -> Panel {
         .build();
     header.pack_start(&new_btn);
     let menu = gio::Menu::new();
+    let tools = gio::Menu::new();
+    tools.append(Some("Rephraser…"), Some("app.rephraser"));
+    tools.append(Some("Add to Google Calendar…"), Some("app.add-to-calendar"));
+    menu.append_section(None, &tools);
     let data = gio::Menu::new();
     data.append(Some("Export Notes…"), Some("app.export"));
     data.append(Some("Import Notes…"), Some("app.import"));
