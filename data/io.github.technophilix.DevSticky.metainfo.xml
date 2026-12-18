@@ -32,6 +32,14 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.0" date="2026-12-18">
+      <description>
+        <ul>
+          <li>Rephraser: turn text into formal or academic English with a free AI model</li>
+          <li>Add to Google Calendar: create events in your Google Calendar</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-08"/>
   </releases>
 </component>
