@@ -115,8 +115,9 @@ fn time_spin(max: f64, value: u32, step: f64) -> gtk::SpinButton {
     spin
 }
 
-pub fn show(panel: &Panel) {
-    panel.show(None);
+/// `token` is a Wayland activation token, see [`Panel::show`].
+pub fn show(panel: &Panel, token: Option<&str>) {
+    panel.show(token);
     let parent = panel.window.clone();
 
     // Defaults: today, at the next full hour (tomorrow 09:00 late in the evening).

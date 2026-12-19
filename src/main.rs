@@ -128,14 +128,14 @@ fn setup_actions(app: &adw::Application, state: &Rc<AppState>, panel: &list_wind
     let a = app.downgrade();
     rephraser.connect_activate(move |_, _| {
         if let Some(app) = a.upgrade() {
-            rephraser::show(&app);
+            rephraser::show(&app, None);
         }
     });
     app.add_action(&rephraser);
 
     let calendar = gio::SimpleAction::new("add-to-calendar", None);
     let p = panel.clone();
-    calendar.connect_activate(move |_, _| calendar_dialog::show(&p));
+    calendar.connect_activate(move |_, _| calendar_dialog::show(&p, None));
     app.add_action(&calendar);
 
     let check_updates = gio::SimpleAction::new("check-updates", None);
@@ -369,6 +369,10 @@ fn start_tray(app: &adw::Application, state: &Rc<AppState>, panel: &list_window:
                 }
                 tray::TrayEvent::NewTodo(token) => {
                     note_window::create(&app, &state, token.as_deref(), model::TODO_TEMPLATE)
+                }
+                tray::TrayEvent::Rephraser(token) => rephraser::show(&app, token.as_deref()),
+                tray::TrayEvent::AddToCalendar(token) => {
+                    calendar_dialog::show(&panel, token.as_deref())
                 }
                 tray::TrayEvent::Quit => app.activate_action("quit", None),
                 tray::TrayEvent::Gone => {

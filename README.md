@@ -10,9 +10,9 @@ Sticky notes for developers on Linux and macOS, built with Rust, GTK4 and libadw
 - Note colors, pinning, autosave
 - Top-bar icon: click to open a quick search panel, click again (or Esc) to hide
 - Fully offline. Move notes between machines with Export / Import (main menu)
-- **Rephraser…** (main menu, Ctrl/⌘+R): turns your text into polished **Formal** or
+- **Rephraser…** (main menu or top-bar menu, Ctrl/⌘+R): turns your text into polished **Formal** or
   **Academic** English using a free AI model with your own API key
-- **Add to Google Calendar…** (main menu): sign in with Google once, then add events
+- **Add to Google Calendar…** (main menu or top-bar menu): sign in with Google once, then add events
 - **Check for Updates…** (main menu or top-bar menu) looks up the latest GitHub release
 - DevSticky only goes online when you use one of these three features
 
@@ -132,6 +132,11 @@ also works, but leaves the Start at Login entry and your notes in
 
 Pushing a tag like `v0.1.0` to GitHub builds both packages on Ubuntu 24.04 and
 Fedora 41 and attaches them to a GitHub Release (`.github/workflows/release.yml`).
+
+To publish a release, run `./scripts/release.sh` on `master`. It asks for a commit
+message, the new version and release notes, runs the tests, updates the version files,
+commits, tags, pushes, and follows the GitHub build until the release is out.
+`./scripts/release.sh --dry-run` shows the plan without changing anything.
 
 The top-bar icon uses the StatusNotifierItem protocol: it works out of the box on
 Ubuntu (AppIndicator extension), KDE, XFCE, Cinnamon and waybar. On stock GNOME,

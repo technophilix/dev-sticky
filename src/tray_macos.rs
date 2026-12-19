@@ -19,6 +19,8 @@ pub enum TrayEvent {
     CheckUpdates,
     NewNote(Option<String>),
     NewTodo(Option<String>),
+    Rephraser(Option<String>),
+    AddToCalendar(Option<String>),
     Quit,
     Gone,
     Back,
@@ -35,12 +37,17 @@ pub fn spawn(tx: async_channel::Sender<TrayEvent>) -> anyhow::Result<TrayHandle>
     let search = MenuItem::new("Search Notes", true, None);
     let new_note = MenuItem::new("New Note", true, None);
     let new_todo = MenuItem::new("New To-do List", true, None);
+    let rephraser = MenuItem::new("Rephraser…", true, None);
+    let calendar = MenuItem::new("Add to Google Calendar…", true, None);
     let updates = MenuItem::new("Check for Updates…", true, None);
     let quit = MenuItem::new("Quit DevSticky", true, None);
     let menu = Menu::with_items(&[
         &search,
         &new_note,
         &new_todo,
+        &PredefinedMenuItem::separator(),
+        &rephraser,
+        &calendar,
         &PredefinedMenuItem::separator(),
         &updates,
         &quit,
@@ -50,6 +57,8 @@ pub fn spawn(tx: async_channel::Sender<TrayEvent>) -> anyhow::Result<TrayHandle>
         (search.id().clone(), TrayEvent::Show as fn(Option<String>) -> TrayEvent),
         (new_note.id().clone(), TrayEvent::NewNote),
         (new_todo.id().clone(), TrayEvent::NewTodo),
+        (rephraser.id().clone(), TrayEvent::Rephraser),
+        (calendar.id().clone(), TrayEvent::AddToCalendar),
     ];
     let quit_id = quit.id().clone();
     let updates_id = updates.id().clone();

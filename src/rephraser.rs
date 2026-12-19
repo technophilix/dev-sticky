@@ -47,18 +47,22 @@ fn heading(text: &str) -> gtk::Label {
         .build()
 }
 
-/// Opens the Rephraser, or brings the open one to the front.
-pub fn show(app: &adw::Application) {
+/// Opens the Rephraser, or brings the open one to the front. `token` is a Wayland
+/// activation token, needed when opening from the tray so the window gets focus.
+pub fn show(app: &adw::Application, token: Option<&str>) {
     thread_local! {
         static OPEN: RefCell<glib::WeakRef<adw::ApplicationWindow>> = RefCell::default();
     }
-    if let Some(w) = OPEN.with(|o| o.borrow().upgrade()) {
-        w.present();
-        crate::bring_to_front();
-        return;
+    let window = OPEN.with(|o| o.borrow().upgrade()).unwrap_or_else(|| {
+        let window = build(app);
+        OPEN.with(|o| o.borrow().set(Some(&window)));
+        // A closed window must never be shown again: it can't be closed a second time.
+        window.connect_destroy(|_| OPEN.with(|o| o.borrow().set(None)));
+        window
+    });
+    if let Some(t) = token {
+        window.set_startup_id(t);
     }
-    let window = build(app);
-    OPEN.with(|o| o.borrow().set(Some(&window)));
     window.present();
     crate::bring_to_front();
 }
@@ -162,24 +166,30 @@ fn build(app: &adw::Application) -> adw::ApplicationWindow {
     };
     refresh_note();
 
-    // Convert.
+    // Convert. The button, toasts and window are held weakly: they own this closure,
+    // so strong references would keep the window alive after it is closed.
     let busy = Rc::new(std::cell::Cell::new(false));
     let do_convert = {
         let (input, output, convert, spinner, copy, toasts, academic, window, busy) = (
             input.clone(),
             output.clone(),
-            convert.clone(),
+            convert.downgrade(),
             spinner.clone(),
-            copy.clone(),
-            toasts.clone(),
+            copy.downgrade(),
+            toasts.downgrade(),
             academic.clone(),
-            window.clone(),
+            window.downgrade(),
             busy.clone(),
         );
         Rc::new(move || {
             if busy.get() {
                 return;
             }
+            let (Some(convert), Some(copy), Some(toasts)) =
+                (convert.upgrade(), copy.upgrade(), toasts.upgrade())
+            else {
+                return;
+            };
             let text = text_of(&input);
             if text.trim().is_empty() {
                 toasts.add_toast(adw::Toast::new("Type or paste some text first"));
@@ -226,7 +236,9 @@ fn build(app: &adw::Application) -> adw::ApplicationWindow {
                                 "{model_used} is no longer available; switched to {new_model}",
                                 model_used = if model_was.is_empty() { p.default_model } else { &model_was }
                             )));
-                            ActionGroupExt::activate_action(&window, "refresh-note", None);
+                            if let Some(w) = window.upgrade() {
+                                ActionGroupExt::activate_action(&w, "refresh-note", None);
+                            }
                         }
                     }
                     Err(e) => {
@@ -239,7 +251,9 @@ fn build(app: &adw::Application) -> adw::ApplicationWindow {
                             toast.set_button_label(Some("Settings"));
                             let w = window.clone();
                             toast.connect_button_clicked(move |_| {
-                                ActionGroupExt::activate_action(&w, "settings", None)
+                                if let Some(w) = w.upgrade() {
+                                    ActionGroupExt::activate_action(&w, "settings", None);
+                                }
                             });
                         }
                         toasts.add_toast(toast);
@@ -272,12 +286,18 @@ fn build(app: &adw::Application) -> adw::ApplicationWindow {
         i.grab_focus();
     });
 
-    let c = copy.clone();
-    output.buffer().connect_changed(move |b| c.set_sensitive(b.char_count() > 0));
-    let (o, t) = (output.clone(), toasts.clone());
+    let c = copy.downgrade();
+    output.buffer().connect_changed(move |b| {
+        if let Some(c) = c.upgrade() {
+            c.set_sensitive(b.char_count() > 0);
+        }
+    });
+    let (o, t) = (output.clone(), toasts.downgrade());
     copy.connect_clicked(move |btn| {
         btn.clipboard().set_text(&text_of(&o));
-        t.add_toast(adw::Toast::new("Copied"));
+        if let Some(t) = t.upgrade() {
+            t.add_toast(adw::Toast::new("Copied"));
+        }
     });
 
     let refresh = Rc::new(refresh_note);
@@ -545,4 +565,44 @@ fn fetch_live(
             fill_suggestions(&button, &ranked);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a display: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a display"]
+    fn reopened_window_can_be_closed() {
+        let app = adw::Application::builder()
+            .application_id("io.github.technophilix.DevSticky.Test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let checked = Rc::new(std::cell::Cell::new(false));
+        let done = checked.clone();
+        app.connect_activate(move |app| {
+            let (app, done) = (app.clone(), done.clone());
+            let hold = app.hold();
+            glib::spawn_future_local(async move {
+                let pause = || glib::timeout_future(std::time::Duration::from_millis(400));
+                for round in 1..=3 {
+                    show(&app, None);
+                    pause().await;
+                    let window = app.windows().first().cloned().expect("the window is open");
+                    let weak = window.downgrade();
+                    window.close();
+                    drop(window);
+                    pause().await;
+                    assert!(app.windows().is_empty(), "round {round}: still open after closing");
+                    assert!(weak.upgrade().is_none(), "round {round}: closed window was kept alive");
+                }
+                done.set(true);
+                drop(hold);
+                app.quit();
+            });
+        });
+        app.run_with_args::<&str>(&[]);
+        assert!(checked.get());
+    }
 }

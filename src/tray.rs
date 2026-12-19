@@ -17,6 +17,8 @@ pub enum TrayEvent {
     CheckUpdates,
     NewNote(Option<String>),
     NewTodo(Option<String>),
+    Rephraser(Option<String>),
+    AddToCalendar(Option<String>),
     Quit,
     /// The desktop no longer shows tray icons.
     Gone,
@@ -91,6 +93,21 @@ impl ksni::Tray for DevStickyTray {
                 label: "New To-do List".into(),
                 icon_name: "object-select-symbolic".into(),
                 activate: Box::new(|t: &mut Self| t.send(TrayEvent::NewTodo)),
+                ..Default::default()
+            }
+            .into(),
+            ksni::MenuItem::Separator,
+            StandardItem {
+                label: "Rephraser…".into(),
+                icon_name: "document-edit-symbolic".into(),
+                activate: Box::new(|t: &mut Self| t.send(TrayEvent::Rephraser)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Add to Google Calendar…".into(),
+                icon_name: "x-office-calendar-symbolic".into(),
+                activate: Box::new(|t: &mut Self| t.send(TrayEvent::AddToCalendar)),
                 ..Default::default()
             }
             .into(),
