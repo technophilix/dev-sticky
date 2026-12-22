@@ -11,6 +11,10 @@ pub struct Settings {
     pub rephrase_provider: String,
     /// Model chosen per provider id; empty or missing means the provider's default.
     pub rephrase_models: std::collections::BTreeMap<String, String>,
+    /// Last chosen calendar reminders, in minutes before the event; -1 means off
+    /// and missing means never chosen.
+    pub calendar_notify_minutes: Option<i64>,
+    pub calendar_email_minutes: Option<i64>,
 }
 
 pub fn data_dir() -> PathBuf {

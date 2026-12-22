@@ -51,8 +51,14 @@ Your text is sent to the chosen service only when you click Convert.
 ## Add to Google Calendar
 
 Main menu → **Add to Google Calendar…**, click **Sign In** once (your browser opens Google's
-sign-in page), then fill in title, date, time and duration. DevSticky can only create and
-edit calendar events; it never reads your email or other data.
+sign-in page), then fill in title, date, time and duration. You can also set:
+
+- **Repeat:** daily, weekdays, chosen days of the week, monthly or yearly, with an optional end
+- **Reminders:** a phone notification and an email. Phone notifications need the Google Calendar
+  app on your phone, signed in to the same account with notifications allowed
+- **Guests** (Google emails them an invitation), a **Google Meet** link, and busy/free
+
+DevSticky uses its calendar permission only to add events; it never reads your email or other data.
 
 API keys and the Google sign-in are kept in the system keychain (macOS Keychain; GNOME
 Keyring / KWallet on Linux). On a Linux desktop without a keyring they are kept in

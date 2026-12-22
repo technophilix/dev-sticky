@@ -2,15 +2,16 @@
 //! signed-in user's primary Google Calendar.
 
 use adw::prelude::*;
-use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, TimeZone, Timelike};
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::google_calendar::{self as gcal, Event, When};
+use crate::google_calendar::{self as gcal, Event, Frequency, Repeat, RepeatEnd, When};
 use crate::list_window::Panel;
+use crate::settings;
 
 const DURATIONS: &[(&str, i64)] = &[
     ("15 minutes", 15),
@@ -24,6 +25,204 @@ const DURATIONS: &[(&str, i64)] = &[
     ("All afternoon (5 hours)", 300),
 ];
 const DEFAULT_DURATION: u32 = 3; // 1 hour
+
+/// Reminder choices, in minutes before the start.
+type Reminders = &'static [(&'static str, Option<i64>)];
+const TIMED_REMINDERS: Reminders = &[
+    ("Off", None),
+    ("At start time", Some(0)),
+    ("5 minutes before", Some(5)),
+    ("10 minutes before", Some(10)),
+    ("15 minutes before", Some(15)),
+    ("30 minutes before", Some(30)),
+    ("1 hour before", Some(60)),
+    ("2 hours before", Some(120)),
+    ("1 day before", Some(24 * 60)),
+    ("2 days before", Some(2 * 24 * 60)),
+    ("1 week before", Some(7 * 24 * 60)),
+];
+/// Google counts back from midnight at the start of an all-day event.
+const ALL_DAY_REMINDERS: Reminders = &[
+    ("Off", None),
+    ("Day before at 18:00", Some(6 * 60)),
+    ("Day before at 09:00", Some(15 * 60)),
+    ("2 days before at 09:00", Some(24 * 60 + 15 * 60)),
+    ("1 week before at 09:00", Some(6 * 24 * 60 + 15 * 60)),
+];
+
+const REPEATS: &[&str] = &[
+    "Does not repeat",
+    "Daily",
+    "Every weekday (Mon–Fri)",
+    "Weekly",
+    "Monthly, same date",
+    "Monthly, same weekday",
+    "Yearly",
+];
+const WEEK: [(&str, Weekday); 7] = [
+    ("Mon", Weekday::Mon),
+    ("Tue", Weekday::Tue),
+    ("Wed", Weekday::Wed),
+    ("Thu", Weekday::Thu),
+    ("Fri", Weekday::Fri),
+    ("Sat", Weekday::Sat),
+    ("Sun", Weekday::Sun),
+];
+
+fn combo(title: &str, names: &[&str], selected: u32) -> adw::ComboRow {
+    adw::ComboRow::builder()
+        .title(title)
+        .model(&gtk::StringList::new(names))
+        .selected(selected)
+        .build()
+}
+
+/// A reminder row, set to the choice for `minutes`.
+fn reminder_row(title: &str, choices: Reminders, minutes: Option<i64>) -> adw::ComboRow {
+    let names: Vec<&str> = choices.iter().map(|(n, _)| *n).collect();
+    let selected = choices.iter().position(|(_, m)| *m == minutes).unwrap_or(0);
+    combo(title, &names, selected as u32)
+}
+
+fn reminder_minutes(row: &adw::ComboRow, choices: Reminders) -> Option<i64> {
+    choices.get(row.selected() as usize).and_then(|(_, m)| *m)
+}
+
+/// Splits "a@x.com, b@y.com"; `Err` is the first entry that isn't an email address.
+fn parse_guests(text: &str) -> Result<Vec<String>, String> {
+    text.split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.split_once('@') {
+            Some((name, host)) if !name.is_empty() && host.contains('.') && !host.contains('@') => Ok(s.to_string()),
+            _ => Err(s.to_string()),
+        })
+        .collect()
+}
+
+/// The "Repeat" group.
+struct RepeatPicker {
+    group: adw::PreferencesGroup,
+    kind: adw::ComboRow,
+    interval: adw::SpinRow,
+    days_row: adw::ActionRow,
+    days: Vec<gtk::ToggleButton>,
+    ends: adw::ComboRow,
+    until: DatePicker,
+    count: adw::SpinRow,
+}
+
+impl RepeatPicker {
+    fn new(start: NaiveDate) -> Rc<Self> {
+        let days_box = gtk::Box::builder()
+            .css_classes(["linked"])
+            .halign(gtk::Align::Center)
+            .margin_top(8)
+            .margin_bottom(8)
+            .build();
+        let days: Vec<_> = WEEK
+            .iter()
+            .map(|(name, day)| {
+                let b = gtk::ToggleButton::builder().label(*name).active(*day == start.weekday()).build();
+                days_box.append(&b);
+                b
+            })
+            .collect();
+        let days_row = adw::ActionRow::builder().activatable(false).build();
+        days_row.set_child(Some(&days_box));
+        let picker = Rc::new(Self {
+            group: adw::PreferencesGroup::new(),
+            kind: combo("Repeat", REPEATS, 0),
+            interval: adw::SpinRow::with_range(1.0, 99.0, 1.0),
+            days_row,
+            days,
+            ends: combo("Ends", &["Never", "On a date", "After a number of times"], 0),
+            until: DatePicker::new("Last day", start + chrono::Months::new(1), |_| {}),
+            count: adw::SpinRow::with_range(2.0, 730.0, 1.0),
+        });
+        picker.count.set_title("Number of times");
+        picker.count.set_value(10.0);
+        picker.group.add(&picker.kind);
+        picker.group.add(&picker.interval);
+        picker.group.add(&picker.days_row);
+        picker.group.add(&picker.ends);
+        picker.group.add(&picker.until.row);
+        picker.group.add(&picker.count);
+        for row in [&picker.kind, &picker.ends] {
+            let p = Rc::downgrade(&picker);
+            row.connect_selected_notify(move |_| {
+                if let Some(p) = p.upgrade() {
+                    p.update();
+                }
+            });
+        }
+        picker.update();
+        picker
+    }
+
+    /// Shows the rows that matter for what is selected.
+    fn update(&self) {
+        let (kind, ends) = (self.kind.selected(), self.ends.selected());
+        let unit = match kind {
+            1 => "days",
+            3 => "weeks",
+            4 | 5 => "months",
+            _ => "years",
+        };
+        self.interval.set_title(&format!("Repeat every ({unit})"));
+        self.interval.set_visible(kind != 0 && kind != 2);
+        self.days_row.set_visible(kind == 3);
+        self.ends.set_visible(kind != 0);
+        self.until.row.set_visible(kind != 0 && ends == 1);
+        self.count.set_visible(kind != 0 && ends == 2);
+    }
+
+    fn selected_days(&self) -> Vec<Weekday> {
+        let on = self.days.iter().zip(WEEK).filter(|(b, _)| b.is_active());
+        on.map(|(_, (_, day))| day).collect()
+    }
+
+    /// The start date moved: a single chosen weekday moves with it.
+    fn start_changed(&self, start: NaiveDate) {
+        if self.selected_days().len() <= 1 {
+            for (b, (_, day)) in self.days.iter().zip(WEEK) {
+                b.set_active(day == start.weekday());
+            }
+        }
+        if self.until.date.get() < start {
+            self.until.set(start + chrono::Months::new(1));
+        }
+    }
+
+    /// `Err` is a message for the user.
+    fn value(&self, start: NaiveDate) -> Result<Option<Repeat>, &'static str> {
+        let mut interval = self.interval.value() as u32;
+        let frequency = match self.kind.selected() {
+            1 => Frequency::Daily,
+            2 => {
+                interval = 1;
+                Frequency::Weekly(WEEK[..5].iter().map(|(_, d)| *d).collect())
+            }
+            3 => Frequency::Weekly(self.selected_days()),
+            4 => Frequency::MonthlyByDate,
+            5 => Frequency::MonthlyByWeekday,
+            6 => Frequency::Yearly,
+            _ => return Ok(None),
+        };
+        if let Frequency::Weekly(days) = &frequency
+            && !days.contains(&start.weekday())
+        {
+            return Err("The start date must fall on one of the repeat days");
+        }
+        let end = match self.ends.selected() {
+            1 if self.until.date.get() < start => return Err("The repeat ends before the event starts"),
+            1 => RepeatEnd::On(self.until.date.get()),
+            2 => RepeatEnd::After(self.count.value() as u32),
+            _ => RepeatEnd::Never,
+        };
+        Ok(Some(Repeat { frequency, interval, end }))
+    }
+}
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     gio::spawn_blocking(f).await.ok()
@@ -152,12 +351,14 @@ pub fn show(panel: &Panel, token: Option<&str>) {
     // ---- when
     let all_day = adw::SwitchRow::builder().title("All day").build();
     let end_picker = Rc::new(DatePicker::new("Ends", day, |_| {}));
-    let ep = end_picker.clone();
+    let repeat = RepeatPicker::new(day);
+    let (ep, rp) = (end_picker.clone(), repeat.clone());
     let start_picker = Rc::new(DatePicker::new("Date", day, move |d| {
         // Keep the all-day end on or after the start.
         if ep.date.get() < d {
             ep.set(d);
         }
+        rp.start_changed(d);
     }));
 
     let hour_spin = time_spin(23.0, hour, 1.0);
@@ -183,11 +384,45 @@ pub fn show(panel: &Panel, token: Option<&str>) {
     when_group.add(&duration_row);
     when_group.add(&end_picker.row);
     end_picker.row.set_visible(false);
+
+    // ---- reminders, starting from the last choice
+    let saved = settings::load();
+    let last = |minutes: Option<i64>, default| Some(minutes.unwrap_or(default)).filter(|m| *m >= 0);
+    let notify_row = reminder_row("Phone notification", TIMED_REMINDERS, last(saved.calendar_notify_minutes, 10));
+    let email_row = reminder_row("Email", TIMED_REMINDERS, last(saved.calendar_email_minutes, 60));
+    let notify_day_row = reminder_row("Phone notification", ALL_DAY_REMINDERS, Some(15 * 60));
+    let email_day_row = reminder_row("Email", ALL_DAY_REMINDERS, Some(15 * 60));
+    let reminder_group = adw::PreferencesGroup::builder()
+        .title("Reminders")
+        .description("Phone notifications come from the Google Calendar app, signed in to this account")
+        .build();
+    for row in [&notify_row, &notify_day_row, &email_row, &email_day_row] {
+        reminder_group.add(row);
+    }
+    notify_day_row.set_visible(false);
+    email_day_row.set_visible(false);
+
+    // ---- guests and more
+    let guests_row = adw::EntryRow::builder().title("Invite guests (emails, separated by commas)").build();
+    let meet_row = adw::SwitchRow::builder().title("Add Google Meet video call").build();
+    let busy_row = combo("Show as", &["Busy", "Free"], 0);
+    let guests_group = adw::PreferencesGroup::builder()
+        .title("Guests")
+        .description("Google emails an invitation to each guest")
+        .build();
+    guests_group.add(&guests_row);
+    guests_group.add(&meet_row);
+    guests_group.add(&busy_row);
+
     let (t, d, e) = (time_row.clone(), duration_row.clone(), end_picker.row.clone());
+    let timed_rows = [notify_row.clone(), email_row.clone()];
+    let day_rows = [notify_day_row.clone(), email_day_row.clone()];
     all_day.connect_active_notify(move |s| {
         t.set_visible(!s.is_active());
         d.set_visible(!s.is_active());
         e.set_visible(s.is_active());
+        timed_rows.iter().for_each(|r| r.set_visible(!s.is_active()));
+        day_rows.iter().for_each(|r| r.set_visible(s.is_active()));
     });
 
     // ---- details
@@ -213,6 +448,9 @@ pub fn show(panel: &Panel, token: Option<&str>) {
     page.add(&account_group);
     page.add(&event_group);
     page.add(&when_group);
+    page.add(&repeat.group);
+    page.add(&reminder_group);
+    page.add(&guests_group);
     page.add(&details_group);
 
     let add_btn = gtk::Button::builder()
@@ -393,12 +631,49 @@ pub fn show(panel: &Panel, token: Option<&str>) {
             let minutes = DURATIONS[(duration_row.selected() as usize).min(DURATIONS.len() - 1)].1;
             When::Timed { start, end: start + ChronoDuration::minutes(minutes) }
         };
+        let repeat = match repeat.value(sp.date.get()) {
+            Ok(r) => r,
+            Err(message) => {
+                t.add_toast(adw::Toast::new(message));
+                return;
+            }
+        };
+        let guests = match parse_guests(&guests_row.text()) {
+            Ok(g) => g,
+            Err(bad) => {
+                let text = format!("“{bad}” isn't an email address");
+                t.add_toast(adw::Toast::builder().title(text).use_markup(false).build());
+                return;
+            }
+        };
+        let (notify_minutes, email_minutes) = if all_day.is_active() {
+            (
+                reminder_minutes(&notify_day_row, ALL_DAY_REMINDERS),
+                reminder_minutes(&email_day_row, ALL_DAY_REMINDERS),
+            )
+        } else {
+            let chosen = (
+                reminder_minutes(&notify_row, TIMED_REMINDERS),
+                reminder_minutes(&email_row, TIMED_REMINDERS),
+            );
+            let mut s = settings::load();
+            s.calendar_notify_minutes = Some(chosen.0.unwrap_or(-1));
+            s.calendar_email_minutes = Some(chosen.1.unwrap_or(-1));
+            settings::save(&s);
+            chosen
+        };
         let buf = details.buffer();
         let event = Event {
             title,
             description: buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string(),
             location: location_row.text().trim().to_string(),
             when,
+            repeat,
+            notify_minutes,
+            email_minutes,
+            guests,
+            video_call: meet_row.is_active(),
+            busy: busy_row.selected() == 0,
         };
         btn.set_sensitive(false);
         btn.set_label("Adding…");
@@ -434,4 +709,16 @@ pub fn show(panel: &Panel, token: Option<&str>) {
     });
 
     dialog.present(Some(&parent));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_guests() {
+        assert_eq!(parse_guests(" a@x.com, b@y.org;").unwrap(), ["a@x.com", "b@y.org"]);
+        assert!(parse_guests("").unwrap().is_empty());
+        assert_eq!(parse_guests("a@x.com, bob"), Err("bob".to_string()));
+    }
 }

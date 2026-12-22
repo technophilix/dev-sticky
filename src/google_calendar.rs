@@ -11,6 +11,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{Datelike, NaiveDate, Weekday};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
@@ -342,10 +343,102 @@ pub struct Event {
     pub description: String,
     pub location: String,
     pub when: When,
+    pub repeat: Option<Repeat>,
+    /// Minutes before the start for a notification in Google Calendar (phone and web).
+    pub notify_minutes: Option<i64>,
+    /// Minutes before the start for an email reminder.
+    pub email_minutes: Option<i64>,
+    /// Email addresses; Google emails them an invitation.
+    pub guests: Vec<String>,
+    pub video_call: bool,
+    /// Show as busy (or free) to people who can see the calendar.
+    pub busy: bool,
 }
 
-fn event_json(e: &Event) -> Value {
-    let (start, end) = match &e.when {
+#[derive(Debug, Clone, PartialEq)]
+pub enum Frequency {
+    Daily,
+    /// On these days of the week.
+    Weekly(Vec<Weekday>),
+    /// On the start date's day of the month.
+    MonthlyByDate,
+    /// On the start date's weekday, e.g. the 2nd Tuesday.
+    MonthlyByWeekday,
+    Yearly,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RepeatEnd {
+    Never,
+    /// Last day it may happen on.
+    On(NaiveDate),
+    /// Number of times, the first included.
+    After(u32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repeat {
+    pub frequency: Frequency,
+    /// Every `interval` days, weeks, months or years.
+    pub interval: u32,
+    pub end: RepeatEnd,
+}
+
+/// Which weekday of its month `d` is: 1 to 4, or -1 (the last) for a 5th one,
+/// which many months don't have.
+pub fn week_of_month(d: NaiveDate) -> i32 {
+    match (d.day() - 1) / 7 + 1 {
+        5 => -1,
+        n => n as i32,
+    }
+}
+
+fn weekday_code(d: Weekday) -> &'static str {
+    ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][d.num_days_from_monday() as usize]
+}
+
+/// The iCalendar (RFC 5545) rule for `r`.
+fn rrule(r: &Repeat, when: &When) -> String {
+    let start = match when {
+        When::AllDay { start, .. } => *start,
+        When::Timed { start, .. } => start.date_naive(),
+    };
+    let mut rule = String::from("RRULE:");
+    rule += &match &r.frequency {
+        Frequency::Daily => "FREQ=DAILY".to_string(),
+        Frequency::Weekly(days) => {
+            let days: Vec<_> = days.iter().map(|d| weekday_code(*d)).collect();
+            format!("FREQ=WEEKLY;BYDAY={}", days.join(","))
+        }
+        Frequency::MonthlyByDate => "FREQ=MONTHLY".to_string(),
+        Frequency::MonthlyByWeekday => {
+            format!("FREQ=MONTHLY;BYDAY={}{}", week_of_month(start), weekday_code(start.weekday()))
+        }
+        Frequency::Yearly => "FREQ=YEARLY".to_string(),
+    };
+    if r.interval > 1 {
+        rule += &format!(";INTERVAL={}", r.interval);
+    }
+    match (&r.end, when) {
+        (RepeatEnd::Never, _) => {}
+        (RepeatEnd::After(n), _) => rule += &format!(";COUNT={n}"),
+        (RepeatEnd::On(d), When::AllDay { .. }) => rule += &format!(";UNTIL={}", d.format("%Y%m%d")),
+        (RepeatEnd::On(d), When::Timed { start, .. }) => {
+            // UNTIL must be in UTC here. The start time on the last day is included.
+            let last = d.and_time(start.time()).and_local_timezone(chrono::Local);
+            let last = last.latest().map_or_else(
+                || d.and_time(start.time()).and_utc(),
+                |t| t.with_timezone(&chrono::Utc),
+            );
+            rule += &format!(";UNTIL={}", last.format("%Y%m%dT%H%M%SZ"));
+        }
+    }
+    rule
+}
+
+/// `time_zone` is an IANA name such as "Asia/Kolkata".
+fn event_json(e: &Event, time_zone: Option<&str>) -> Value {
+    let (mut start, mut end) = match &e.when {
         When::AllDay { start, end } => (
             json!({ "date": start.format("%Y-%m-%d").to_string() }),
             // Google's end date is exclusive.
@@ -356,7 +449,34 @@ fn event_json(e: &Event) -> Value {
             json!({ "dateTime": end.to_rfc3339() }),
         ),
     };
-    let mut v = json!({ "summary": e.title, "start": start, "end": end });
+    if let (When::Timed { .. }, Some(tz)) = (&e.when, time_zone) {
+        // Repeating events need it, to stay at the same local time across clock changes.
+        start["timeZone"] = json!(tz);
+        end["timeZone"] = json!(tz);
+    }
+    let reminders: Vec<Value> = [("popup", e.notify_minutes), ("email", e.email_minutes)]
+        .into_iter()
+        .filter_map(|(method, minutes)| Some(json!({ "method": method, "minutes": minutes? })))
+        .collect();
+    let mut v = json!({
+        "summary": e.title,
+        "start": start,
+        "end": end,
+        "reminders": { "useDefault": false, "overrides": reminders },
+        "transparency": if e.busy { "opaque" } else { "transparent" },
+    });
+    if let Some(r) = &e.repeat {
+        v["recurrence"] = json!([rrule(r, &e.when)]);
+    }
+    if !e.guests.is_empty() {
+        v["attendees"] = e.guests.iter().map(|g| json!({ "email": g })).collect();
+    }
+    if e.video_call {
+        v["conferenceData"] = json!({ "createRequest": {
+            "requestId": uuid::Uuid::new_v4().to_string(),
+            "conferenceSolutionKey": { "type": "hangoutsMeet" },
+        }});
+    }
     if !e.description.trim().is_empty() {
         v["description"] = json!(e.description);
     }
@@ -368,13 +488,19 @@ fn event_json(e: &Event) -> Value {
 
 /// Blocking. Creates the event in the primary calendar; returns its web link.
 pub fn create_event(e: &Event) -> Result<String> {
+    let time_zone = iana_time_zone::get_timezone().ok();
+    if time_zone.is_none() && e.repeat.is_some() && matches!(e.when, When::Timed { .. }) {
+        bail!("couldn't find this computer's time zone, which repeating events need");
+    }
     let token = access_token()?;
     let (status, v) = read_json(
         agent()
             .post(EVENTS_URL)
+            .query("conferenceDataVersion", "1")
+            .query("sendUpdates", "all")
             .header("Authorization", &format!("Bearer {token}"))
             .header("Content-Type", "application/json")
-            .send(event_json(e).to_string()),
+            .send(event_json(e, time_zone.as_deref()).to_string()),
     )?;
     if status == 401 {
         *ACCESS.lock().unwrap() = None;
@@ -398,7 +524,28 @@ pub fn create_event(e: &Event) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use chrono::{Local, TimeZone};
+
+    fn event(when: When) -> Event {
+        Event {
+            title: "T".into(),
+            description: String::new(),
+            location: String::new(),
+            when,
+            repeat: None,
+            notify_minutes: None,
+            email_minutes: None,
+            guests: vec![],
+            video_call: false,
+            busy: true,
+        }
+    }
+
+    fn timed() -> When {
+        // Tuesday
+        let start = Local.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+        When::Timed { start, end: start + chrono::Duration::hours(1) }
+    }
 
     #[test]
     fn pkce_matches_rfc7636_example() {
@@ -435,15 +582,57 @@ mod tests {
     #[test]
     fn all_day_end_is_exclusive() {
         let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
-        let e = Event {
-            title: "T".into(),
-            description: String::new(),
-            location: String::new(),
-            when: When::AllDay { start: d(20), end: d(21) },
-        };
-        let v = event_json(&e);
+        let v = event_json(&event(When::AllDay { start: d(20), end: d(21) }), Some("Asia/Kolkata"));
+        assert!(v["start"].get("timeZone").is_none());
         assert_eq!(v["start"]["date"], "2026-12-20");
         assert_eq!(v["end"]["date"], "2026-12-22");
         assert!(v.get("description").is_none());
+    }
+
+    #[test]
+    fn builds_repeat_rules() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let all_day = When::AllDay { start: day, end: day };
+        let rule = |frequency, interval, end, when: &When| rrule(&Repeat { frequency, interval, end }, when);
+        assert_eq!(rule(Frequency::Daily, 1, RepeatEnd::Never, &timed()), "RRULE:FREQ=DAILY");
+        assert_eq!(
+            rule(Frequency::Weekly(vec![Weekday::Tue, Weekday::Fri]), 2, RepeatEnd::After(5), &timed()),
+            "RRULE:FREQ=WEEKLY;BYDAY=TU,FR;INTERVAL=2;COUNT=5"
+        );
+        assert_eq!(
+            rule(Frequency::MonthlyByWeekday, 1, RepeatEnd::On(day), &all_day),
+            "RRULE:FREQ=MONTHLY;BYDAY=4TU;UNTIL=20261222"
+        );
+        let utc = Local.with_ymd_and_hms(2026, 12, 31, 10, 0, 0).unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(
+            rule(Frequency::Yearly, 1, RepeatEnd::On(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()), &timed()),
+            format!("RRULE:FREQ=YEARLY;UNTIL={}", utc.format("%Y%m%dT%H%M%SZ"))
+        );
+        assert_eq!(week_of_month(NaiveDate::from_ymd_opt(2026, 12, 29).unwrap()), -1);
+        assert_eq!(week_of_month(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()), 1);
+    }
+
+    #[test]
+    fn sends_reminders_guests_and_meet() {
+        let plain = event_json(&event(timed()), None);
+        assert_eq!(plain["reminders"], json!({"useDefault": false, "overrides": []}));
+        for key in ["recurrence", "attendees", "conferenceData"] {
+            assert!(plain.get(key).is_none());
+        }
+        let mut e = event(timed());
+        e.notify_minutes = Some(10);
+        e.email_minutes = Some(60);
+        e.guests = vec!["a@example.com".into()];
+        e.video_call = true;
+        e.busy = false;
+        let v = event_json(&e, Some("Asia/Kolkata"));
+        assert_eq!(
+            v["reminders"]["overrides"],
+            json!([{"method": "popup", "minutes": 10}, {"method": "email", "minutes": 60}])
+        );
+        assert_eq!(v["start"]["timeZone"], "Asia/Kolkata");
+        assert_eq!(v["attendees"], json!([{"email": "a@example.com"}]));
+        assert_eq!(v["conferenceData"]["createRequest"]["conferenceSolutionKey"]["type"], "hangoutsMeet");
+        assert_eq!(v["transparency"], "transparent");
     }
 }
